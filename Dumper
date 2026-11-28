@@ -331,6 +331,132 @@ if SIGNATURES then
 			return old(self, ...)
 		end))
 	end)
+	-- BridgeNet2: every game remote goes through dataRemoteEvent, keyed by identifierStorage values
+	local Bridges, BDirty = {}, false
+	local function Esc(s)
+		return (tostring(s):gsub("[^%w%p ]", function(c) return string.format("\\%d", c:byte()) end))
+	end
+	local function Ident()
+		local byValue, list = {}, {}
+		local st = game:GetService("ReplicatedStorage"):FindFirstChild("identifierStorage")
+		if st then
+			for n, c in ipairs(st:GetChildren()) do
+				if c:IsA("StringValue") then
+					byValue[c.Value] = { name = c.Name, idx = n }
+					list[#list + 1] = string.format("#%d  %s  value=\"%s\"", n, c.Name, Esc(c.Value))
+				end
+			end
+		end
+		return byValue, list
+	end
+	local function Brief(v, depth, budget)
+		budget.n += 1
+		if budget.n > 300 then return "..." end
+		local t = typeof(v)
+		if t == "string" then return string.format("%q", #v > 80 and v:sub(1, 80) .. "..." or v) end
+		if t == "Instance" then return "<" .. v.ClassName .. "> " .. Full(v) end
+		if t ~= "table" then return t .. ":" .. tostring(v):sub(1, 80) end
+		if depth >= 3 then return "{...}" end
+		local out, n = {}, 0
+		for k, x in next, v do
+			n += 1
+			if n > 12 then out[#out + 1] = "..." break end
+			out[#out + 1] = (type(k) == "number" and "" or (tostring(k) .. "=")) .. Brief(x, depth + 1, budget)
+		end
+		return "{" .. table.concat(out, ", ") .. "}"
+	end
+	local function Shape(v)
+		if typeof(v) ~= "table" then return typeof(v) end
+		local t = {}
+		for i = 1, math.min(#v, 8) do t[i] = typeof(rawget(v, i)) end
+		return "{" .. table.concat(t, ",") .. (#v > 8 and ",..." or "") .. "}"
+	end
+	local function Caller()
+		local tb = debug.traceback("", 3)
+		for line in tb:gmatch("[^\n]+") do
+			if not line:find("BridgeNet2", 1, true) and line:find("%S") and not line:find("Dumper", 1, true) then
+				return (line:gsub("^%s+", ""))
+			end
+		end
+		return "?"
+	end
+	local function BRecord(side, id, data, caller)
+		local key = Esc(id)
+		local e = Bridges[key]
+		if not e then
+			e = { id = id, out = {}, inc = {}, outN = 0, incN = 0, callers = {} }
+			Bridges[key] = e
+		end
+		local nk = side .. "N"
+		e[nk] += 1
+		local sh = Shape(data)
+		local b = e[side]
+		if not b[sh] then b[sh] = { count = 0, sample = Brief(data, 0, { n = 0 }) } end
+		b[sh].count += 1
+		if caller then e.callers[caller] = (e.callers[caller] or 0) + 1 end
+		BDirty = true
+	end
+	local BridgeHook = "not found"
+	if getgc then
+		pcall(function()
+			local all = getgc(true)
+			for i = 1, #all do
+				local t = all[i]
+				if type(t) == "table" and type(rawget(t, "addToQueue")) == "function"
+					and type(rawget(t, "registerBridge")) == "function" and type(rawget(t, "connect")) == "function" then
+					local base = rawget(t, "addToQueue")
+					local wrapper = function(id, data)
+						if not (checkcaller and checkcaller()) then pcall(BRecord, "out", id, data, Caller()) end
+						return base(id, data)
+					end
+					if isreadonly and setreadonly and isreadonly(t) then pcall(setreadonly, t, false) end
+					BridgeHook = pcall(rawset, t, "addToQueue", newcclosure and newcclosure(wrapper) or wrapper) and "installed" or "rawset failed"
+				end
+				if i % 20000 == 0 then task.wait() end
+			end
+		end)
+	end
+	pcall(function()
+		local dre = game:GetService("ReplicatedStorage"):FindFirstChild("dataRemoteEvent")
+		if dre then
+			dre.OnClientEvent:Connect(function(pk)
+				if type(pk) ~= "table" then return end
+				for id, list in next, pk do
+					if type(list) == "table" then
+						for _, d in next, list do pcall(BRecord, "inc", id, d) end
+					else
+						pcall(BRecord, "inc", id, list)
+					end
+				end
+			end)
+		end
+	end)
+	local function BFlush()
+		if not BDirty and Bridges.__written then return end
+		BDirty = false
+		local byValue, list = Ident()
+		local lines = { "BridgeNet2 addToQueue hook: " .. BridgeHook, "", "identifierStorage:" }
+		for _, l in ipairs(list) do lines[#lines + 1] = "  " .. l end
+		lines[#lines + 1] = ""
+		lines[#lines + 1] = "traffic by identifier:"
+		local keys = {}
+		for k in pairs(Bridges) do if k ~= "__written" then keys[#keys + 1] = k end end
+		table.sort(keys)
+		for _, k in ipairs(keys) do
+			local e = Bridges[k]
+			local info = byValue[e.id]
+			lines[#lines + 1] = string.format("id=\"%s\"  %s  out=%d in=%d", k, info and ("#" .. info.idx .. " " .. info.name) or "<not in identifierStorage>", e.outN, e.incN)
+			for _, side in ipairs({ "out", "inc" }) do
+				for sh, v in pairs(e[side]) do
+					lines[#lines + 1] = string.format("    %s %s x%d  %s", side == "out" and "OUT" or "IN ", sh, v.count, v.sample)
+				end
+			end
+			for c, n in pairs(e.callers) do lines[#lines + 1] = "    caller: " .. c .. " x" .. n end
+		end
+		Bridges.__written = true
+		Write("bridges.txt", table.concat(lines, "\n"))
+	end
+	pcall(BFlush)
 	local Watched = {}
 	local function Watch(r)
 		if Watched[r] or r:IsA("RemoteFunction") then return end
@@ -372,6 +498,7 @@ if SIGNATURES then
 		while true do
 			task.wait(5)
 			pcall(Flush)
+			pcall(BFlush)
 		end
 	end)
 	KeepRunning = true
@@ -381,7 +508,11 @@ end
 Stage("modules")
 if MODULES and getloadedmodules then
 	pcall(function() if not isfolder(ROOT .. "/modules") then makefolder(ROOT .. "/modules") end end)
-	local function Dump(v, depth, seen, indent)
+	local MODULE_NODES = 3000
+	local function Dump(v, depth, seen, indent, budget)
+		budget = budget or { n = 0 }
+		budget.n += 1
+		if budget.n > MODULE_NODES then return '"<node limit>"' end
 		if type(v) ~= "table" then
 			local t = typeof(v)
 			if t == "string" then return HttpService:JSONEncode(#v > 200 and v:sub(1, 200) .. "..." or v) end
@@ -398,8 +529,8 @@ if MODULES and getloadedmodules then
 		local out = { "{" }
 		for n, k in ipairs(keys) do
 			if n > 200 then out[#out + 1] = indent .. "  more keys" break end
-			local key = (type(k) == "string" and k:match("^[%a_][%w_]*$")) and k or ("[" .. Dump(k, depth + 1, seen, "") .. "]")
-			out[#out + 1] = indent .. "  " .. key .. " = " .. Dump(rawget(v, k), depth + 1, seen, indent .. "  ") .. ","
+			local key = (type(k) == "string" and k:match("^[%a_][%w_]*$")) and k or ("[" .. Dump(k, depth + 1, seen, "", budget) .. "]")
+			out[#out + 1] = indent .. "  " .. key .. " = " .. Dump(rawget(v, k), depth + 1, seen, indent .. "  ", budget) .. ","
 		end
 		out[#out + 1] = indent .. "}"
 		seen[v] = nil
@@ -420,6 +551,12 @@ if MODULES and getloadedmodules then
 	ModuleState = "running"
 	for n, m in ipairs(mods) do
 		local path = Full(m)
+		local src = Sources[path]
+		if src and (src:find("MoonSec", 1, true) or src:find("Luraph", 1, true) or src:find("protected with", 1, true)) then
+			Stage(string.format("module %d/%d skip obfuscated %s", n, #mods, path))
+			idx[#idx + 1] = path .. " -> skipped: obfuscated, dumping its data crashes the client"
+			continue
+		end
 		Stage(string.format("module %d/%d require %s", n, #mods, path))
 		local finished, ok, data = false, false, nil
 		task.spawn(function()
