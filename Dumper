@@ -17,6 +17,7 @@ local HOOK_OUTGOING = false -- __namecall hook; Legacy TD anti-cheat silently dr
 local MODULE_TIMEOUT = 4
 local MODULE_DEPTH = 4
 local HttpService = game:GetService("HttpService")
+local SELF_SRC = (function() local ok, s = pcall(debug.info, 1, "s") return ok and s or "Dumper" end)()
 
 if not (writefile and makefolder and decompile) then
 	warn("[Dumper] writefile, makefolder and decompile are required")
@@ -374,7 +375,7 @@ if SIGNATURES then
 	local function Caller()
 		local tb = debug.traceback("", 3)
 		for line in tb:gmatch("[^\n]+") do
-			if not line:find("BridgeNet2", 1, true) and line:find("%S") and not line:find("Dumper", 1, true) then
+			if not line:find("BridgeNet2", 1, true) and line:find("%S") and not line:find(SELF_SRC, 1, true) and not line:find("Dumper", 1, true) then
 				return (line:gsub("^%s+", ""))
 			end
 		end
@@ -503,13 +504,13 @@ if SIGNATURES then
 	end
 	task.spawn(function()
 		while true do
-			task.wait(5)
+			task.wait(2)
 			pcall(Flush)
 			pcall(BFlush)
 		end
 	end)
 	KeepRunning = true
-	Write("signatures.txt", "incoming only" .. (HOOK_OUTGOING and (hooked and ", outgoing hook installed" or ", outgoing hook FAILED") or ", outgoing hook off") .. ", waiting for remote traffic (flushes every 5s)")
+	Write("signatures.txt", "incoming only" .. (HOOK_OUTGOING and (hooked and ", outgoing hook installed" or ", outgoing hook FAILED") or ", outgoing hook off") .. ", waiting for remote traffic (flushes every 2s)")
 end
 
 Stage("modules")
