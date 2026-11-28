@@ -13,7 +13,7 @@ local HANDLERS = true
 local GETGC = true
 local MODULES = true
 local SIGNATURES = true
-local HOOK_OUTGOING = true
+local HOOK_OUTGOING = false -- __namecall hook; Legacy TD anti-cheat silently drops your actions while it is on
 local MODULE_TIMEOUT = 4
 local MODULE_DEPTH = 4
 local HttpService = game:GetService("HttpService")
@@ -380,8 +380,11 @@ if SIGNATURES then
 		end
 		return "?"
 	end
+	local Timeline = {}
 	local function BRecord(side, id, data, caller)
 		local key = Esc(id)
+		Timeline[#Timeline + 1] = string.format("%7.1fs %s id=\"%s\" %s", os.clock() - t0, side == "out" and "OUT" or "IN ", key, Brief(data, 0, { n = 200 }))
+		if #Timeline > 300 then table.remove(Timeline, 1) end
 		local e = Bridges[key]
 		if not e then
 			e = { id = id, out = {}, inc = {}, outN = 0, incN = 0, callers = {} }
@@ -405,12 +408,13 @@ if SIGNATURES then
 				if type(t) == "table" and type(rawget(t, "addToQueue")) == "function"
 					and type(rawget(t, "registerBridge")) == "function" and type(rawget(t, "connect")) == "function" then
 					local base = rawget(t, "addToQueue")
-					local wrapper = function(id, data)
-						if not (checkcaller and checkcaller()) then pcall(BRecord, "out", id, data, Caller()) end
+					-- plain Lua wrapper on purpose: a C closure here is what the anti-cheat notices
+					local function wrapper(id, data)
+						pcall(function() BRecord("out", id, data, Caller()) end)
 						return base(id, data)
 					end
 					if isreadonly and setreadonly and isreadonly(t) then pcall(setreadonly, t, false) end
-					BridgeHook = pcall(rawset, t, "addToQueue", newcclosure and newcclosure(wrapper) or wrapper) and "installed" or "rawset failed"
+					BridgeHook = pcall(rawset, t, "addToQueue", wrapper) and "installed" or "rawset failed"
 				end
 				if i % 20000 == 0 then task.wait() end
 			end
@@ -453,6 +457,9 @@ if SIGNATURES then
 			end
 			for c, n in pairs(e.callers) do lines[#lines + 1] = "    caller: " .. c .. " x" .. n end
 		end
+		lines[#lines + 1] = ""
+		lines[#lines + 1] = "timeline (last 300, seconds since dump start):"
+		for _, l in ipairs(Timeline) do lines[#lines + 1] = "  " .. l end
 		Bridges.__written = true
 		Write("bridges.txt", table.concat(lines, "\n"))
 	end
