@@ -942,6 +942,7 @@ local function isBarrier(w)
     return cfg.skipBarriers[w] == true
 end
 
+local DBG
 local MD = {}
 function MD.folder() return RS:FindFirstChild("MatchData") end
 function MD.obj(name)
@@ -2113,6 +2114,7 @@ function MT.clearStamps()
     mc.stamps = {Place = {}, Upgrade = {}, Sell = {}, Target = {}}
 end
 function MT.newMatch()
+    DBG.log("NEW MATCH from " .. tostring(mc.matchId) .. " wave=" .. tostring(mc.wave) .. " md=" .. tostring(MD.wave()) .. " " .. debug.traceback("", 2):gsub("\n", " / "):sub(1, 200))
     if mc.rec and finishRecording then finishRecording("New match") end
     mc.matchId = mc.matchId + 1
     mc.wave = 0
@@ -2395,6 +2397,7 @@ function MT.ended(stat)
     if mc.finalSeen then return end
     if mc.wave < 1 and MD.wave() < 1 then return end
     mc.finalSeen = true
+    DBG.log("MATCH END match=" .. tostring(mc.matchId) .. " wave=" .. tostring(mc.wave) .. " stat=" .. tostring(stat ~= nil))
     WH.matchEnd()
     if mc.rec and finishRecording then finishRecording("Round ended") end
     mc.matchId = mc.matchId + 1
@@ -2535,6 +2538,90 @@ end
 local function same(myMatch)
     return alive() and mc.play and mc.matchId == myMatch
 end
+DBG = {on = true, buf = {}, dirty = false, file = "LegacyTD/debug.txt", why = "", t0 = os.clock()}
+function DBG.log(text)
+    if not DBG.on then return end
+    local b = DBG.buf
+    b[#b + 1] = string.format("[%7.1f] %s", os.clock() - DBG.t0, tostring(text))
+    if #b > 4000 then table.remove(b, 1) end
+    DBG.dirty = true
+end
+function DBG.step()
+    local s = mc.steps and mc.steps[mc.stepNo]
+    if not s then return "step -" end
+    return string.format("step %d/%d %s %s %s lv=%s w=%s", mc.stepNo, #mc.steps, tostring(s.t), tostring(s.k), tostring(s.n), tostring(s.lv), tostring(s.w))
+end
+function DBG.why(text)
+    text = tostring(text)
+    if text == DBG.why_ then return end
+    DBG.why_ = text
+    mc.why = text
+    DBG.log(DBG.step() .. " | " .. text)
+end
+function DBG.near(s)
+    if not s or not s.p then return "" end
+    local pos = (s.k and mc.k2pos and mc.k2pos[s.k]) or Vector3.new(s.p[1], s.p[2], s.p[3])
+    local out = {}
+    for m, e in pairs(mc.reg) do
+        local ep = e.pos or pos
+        local ok, mp = pcall(function() return m:GetPivot().Position end)
+        if ok then ep = mp end
+        local d = xzDist(ep, pos)
+        if d < 6 then
+            local lv = m:FindFirstChild("TroopLevel")
+            out[#out + 1] = string.format("%s d=%.1f lv=%s live=%s away=%s gone=%s par=%s claim=%s",
+                tostring(e.name), d, lv and tostring(lv.Value) or "?", tostring(TR and TR.live and TR.live(e, m)),
+                tostring(e.away == true), tostring(e.gone ~= nil), m.Parent and m.Parent.Name or "nil",
+                tostring(mc.claim ~= nil and mc.claim[m] == true))
+        end
+    end
+    return #out > 0 and table.concat(out, " ; ") or "no units near"
+end
+function DBG.snap()
+    local s = mc.steps and mc.steps[mc.stepNo]
+    local reg, live, away = 0, 0, 0
+    for m, e in pairs(mc.reg) do
+        reg = reg + 1
+        if TR and TR.live and TR.live(e, m) then live = live + 1 end
+        if e.away then away = away + 1 end
+    end
+    local tf = workspace:FindFirstChild("Troops")
+    local mine = 0
+    if tf then
+        for _, m in ipairs(tf:GetChildren()) do
+            local o = m:FindFirstChild("TroopOwner")
+            if o and o.Value == lp then mine = mine + 1 end
+        end
+    end
+    local fw = FW.get and FW.get()
+    local pl = fw and fw.Placement
+    DBG.log(string.format("SNAP %s | why=%s | money=%s cash=%s spend=%s nextIn=%.2f | wave=%s md=%s | match=%s ran=%s play=%s running=%s playing=%s final=%s | reg=%d live=%d away=%d mineInTroops=%d folderSame=%s | lock=%s placement=%s inspect=%s | netKey=%s",
+        DBG.step(), tostring(mc.why), tostring(money()), tostring(MX.cash and MX.cash()), mc.spend and tostring(mc.spend.amount) or "nil",
+        (mc.nextAt or 0) - os.clock(), tostring(mc.wave), tostring(MD.wave()), tostring(mc.matchId), tostring(mc.ranMatch),
+        tostring(mc.play), tostring(mc.running), tostring(mc.playing), tostring(mc.finalSeen),
+        reg, live, away, mine, tostring(TR and TR.folder == tf), tostring(GU.lockHeld), tostring(pl ~= nil),
+        pl and tostring(pl.InspectingTroop) or "-", tostring(NET and NET.key and NET.key() ~= nil)))
+    if s and s.t ~= "skip" then DBG.log("  near: " .. DBG.near(s)) end
+end
+function DBG.flush()
+    if not DBG.dirty or type(writefile) ~= "function" then return end
+    DBG.dirty = false
+    pcall(function()
+        if type(isfolder) == "function" and type(makefolder) == "function" and not isfolder("LegacyTD") then makefolder("LegacyTD") end
+        writefile(DBG.file, table.concat(DBG.buf, "\n"))
+    end)
+end
+task.spawn(function()
+    local lastSnap = 0
+    while alive() do
+        task.wait(1)
+        if DBG.on and mc.running and os.clock() - lastSnap >= 5 then
+            lastSnap = os.clock()
+            pcall(DBG.snap)
+        end
+        DBG.flush()
+    end
+end)
 local NET = {sent = {}}
 NET.index, NET.sig = 31, "---UUFUUUUUUUUUFUUUUUFUUUFUFUUUUUFUFUUFUUFUFUUUUUUUU"
 NET.store = UI.MakeStore("LegacyTD/Net", "ld_net_mem")
@@ -2729,6 +2816,7 @@ function MX.place(s, myMatch)
     local p = a2v(s.p)
     local have, he = TR.at(p, s.n, mc.claim)
     if have then
+        DBG.log("  place: already there -> " .. DBG.near(s))
         mc.claim[have] = true
         if s.k then mc.k2pos[s.k] = he.pos end
         return true, have
@@ -2739,12 +2827,14 @@ function MX.place(s, myMatch)
     while same(myMatch) do
         local there, te = TR.at(p, s.n, mc.claim)
         if there then
+            DBG.log("  place: found in loop -> " .. DBG.near(s))
             mc.claim[there] = true
             if s.k then mc.k2pos[s.k] = te.pos end
             return true, there
         end
         local margin = 1 + 0.03 * math.min(moneyFails, 10)
         local price = TW.placePrice(s.n) or s.c or 0
+        DBG.why(string.format("place: wait cash>=%d (price %s, margin %.2f)", math.floor(price * margin), tostring(TW.placePrice(s.n)), margin))
         local ready = waitUntil(function()
             there = TR.at(p, s.n, mc.claim)
             if there then return true end
@@ -2762,7 +2852,8 @@ function MX.place(s, myMatch)
         end
         local before = money()
         local calledAt = os.clock()
-        local sent = NET.place(s.n, p, s.pr)
+        local sent, perr = NET.place(s.n, p, s.pr)
+        DBG.why("place: sent ok=" .. tostring(sent) .. " err=" .. tostring(perr) .. " money=" .. tostring(before))
         MX.touch(0.15)
         local nm, ne
         if sent then
@@ -2793,11 +2884,13 @@ function MX.place(s, myMatch)
             return true, nm
         end
         mc.spend = nil
+        DBG.log("  place: no unit seen | money " .. tostring(before) .. " -> " .. tostring(money()) .. " | " .. DBG.near(s))
         if money() < price then
             moneyFails = moneyFails + 1
             if not sleep(0.35 + 0.15 * math.min(moneyFails, 8), myMatch) then return false end
         else
             attempts = attempts + 1
+            DBG.why("place: rejected x" .. attempts .. " okJob=" .. tostring(NET.okJob == game.JobId))
             stuckAt = stuckAt or os.clock()
             if NET.okJob == game.JobId or relearned then
                 if MX.stuckOut(stuckAt, tostring(s.n) .. " place") then return false end
@@ -2848,16 +2941,19 @@ function MX.upgrade(s, myMatch)
     local misses, moneyFails = 0, 0
     local stuckAt
     while same(myMatch) do
+        DBG.why("upgrade: find unit")
         local m = MX.findWait(s, myMatch)
-        if not m then return false end
+        if not m then DBG.log("  upgrade: unit not found, skip | " .. DBG.near(s)) return false end
         if want and MX.maxLv(s) >= want then return true end
-        if not MX.awayWait(m, myMatch) then return false end
+        DBG.why("upgrade: away wait")
+        if not MX.awayWait(m, myMatch) then DBG.log("  upgrade: away timeout, skip") return false end
         local level = TW.level(m)
         if want and math.max(level, MX.maxLv(s)) >= want then return true end
         local maxL = TW.maxLevel(s.n or m.Name)
         if maxL and level >= maxL then return true end
         local margin = 1 + 0.03 * math.min(moneyFails, 10)
         local price = TW.upPrice(m.Name, level) or s.c or 0
+        DBG.why(string.format("upgrade: lv %d->%s wait cash>=%d (price %s)", level, tostring(want), math.floor(price * margin), tostring(TW.upPrice(m.Name, level))))
         local ready = waitUntil(function()
             local m2 = MX.find(s)
             if not m2 then return true end
@@ -2873,7 +2969,8 @@ function MX.upgrade(s, myMatch)
         if want and math.max(level, MX.maxLv(s)) >= want then return true end
         price = TW.upPrice(m.Name, level) or price
         local before = money()
-        FW.fire("UpgradeTroop", m)
+        local fr = FW.fire("UpgradeTroop", m)
+        DBG.why("upgrade: fired lv " .. level .. " res=" .. tostring(fr) .. " money=" .. tostring(before))
         MX.touch(0.35)
         local up = waitUntil(function()
             local m3 = MX.find(s)
@@ -2890,6 +2987,7 @@ function MX.upgrade(s, myMatch)
             misses, moneyFails, stuckAt = 0, 0, nil
         else
             mc.spend = nil
+            DBG.log("  upgrade: no level change | money " .. tostring(before) .. " -> " .. tostring(money()) .. " | " .. DBG.near(s))
             if money() < price then
                 moneyFails = moneyFails + 1
                 if not sleep(0.35 + 0.15 * math.min(moneyFails, 8), myMatch) then return false end
@@ -2907,9 +3005,11 @@ function MX.sell(s, myMatch)
     local tries, stuckAt = 0, nil
     while same(myMatch) do
         local m = MX.findWait(s, myMatch, 2)
-        if not m then return true end
+        if not m then DBG.log("  sell: unit not found (treated as sold) | " .. DBG.near(s)) return true end
+        DBG.why("sell: away wait")
         if not MX.awayWait(m, myMatch) then return false end
-        FW.fire("SellTroop", m)
+        local fr = FW.fire("SellTroop", m)
+        DBG.why("sell: fired res=" .. tostring(fr) .. " try " .. tries)
         MX.touch(0.3)
         if waitUntil(function() return MX.find(s) == nil end, 2, myMatch, 0.03) then return true end
         tries = tries + 1
@@ -2930,7 +3030,8 @@ function MX.target(s, myMatch)
         if cur == s.mode then return true end
         if clicks >= 12 then return false end
         if not MX.cadence(myMatch) then return false end
-        FW.fire("ChangeTargetting", m)
+        local fr = FW.fire("ChangeTargetting", m)
+        DBG.why("target: fired " .. tostring(cur) .. " -> want " .. tostring(s.mode) .. " res=" .. tostring(fr))
         MX.touch(0.3)
         local moved = waitUntil(function()
             local m2 = MX.find(s)
@@ -2982,9 +3083,11 @@ local function gate(s, myMatch)
     if s.t == "sell" or s.t == "skip" or s.t == "act" or timed or hybrid then
         local w = s.w or 0
         if w > 0 then
+            DBG.why("gate: wait wave " .. w .. " (now " .. tostring(mc.wave) .. ")")
             if not waitUntil(function() return mc.wave >= w end, math.huge, myMatch) then return false end
             if (s.t == "sell" or s.t == "skip" or s.t == "act" or timed) and s.wt then
                 local due = math.min(s.wt, 900)
+                DBG.why(string.format("gate: wait %.1fs into wave %d", due, w))
                 local reached = waitUntil(function()
                     return mc.wave > w or (st.waveStart ~= nil and os.clock() - st.waveStart >= due)
                 end, math.huge, myMatch)
@@ -3021,9 +3124,11 @@ local function runPlayback(myMatch)
         end
         if #missing > 0 then flash("Not in your loadout: " .. table.concat(missing, ", "), "Warning") end
     end
+    DBG.log(string.format("PLAY start match=%s macro=%s mode=%s steps=%d map=%s cur=%s", tostring(myMatch), tostring(mc.selected), tostring(mc.replay), #steps, tostring(mc.map), tostring(currentMap())))
     for i, s in ipairs(steps) do
         if not same(myMatch) then break end
         mc.stepNo = i
+        DBG.why("start")
         if gate(s, myMatch) then
             if s.t == "place" then
                 MX.place(s, myMatch)
@@ -3042,6 +3147,7 @@ local function runPlayback(myMatch)
         end
     end
     local finished = same(myMatch) and mc.stepNo >= #steps
+    DBG.log(string.format("PLAY end match=%s step=%d/%d finished=%s same=%s play=%s curMatch=%s", tostring(myMatch), mc.stepNo, #steps, tostring(finished), tostring(same(myMatch)), tostring(mc.play), tostring(mc.matchId)))
     mc.playing = false
     if finished then flash("Macro finished, waiting for the next match", "Success") end
 end
@@ -3707,6 +3813,21 @@ recSec:AddButton({
         mc.selected = nil
         if macroDD then macroDD:Set(nil, true) end
         flash("Steps cleared")
+    end,
+})
+recSec:AddButton({
+    Name = "Copy Debug Log",
+    Callback = function()
+        pcall(DBG.snap)
+        local b = DBG.buf
+        local from = math.max(1, #b - 400)
+        local txt = table.concat(b, "\n", from, #b)
+        if type(setclipboard) == "function" and pcall(setclipboard, txt) then
+            flash("Debug log copied (" .. (#b - from + 1) .. " lines), full file: " .. DBG.file, "Success")
+        else
+            DBG.flush()
+            flash("Saved to " .. DBG.file, "Success")
+        end
     end,
 })
 local libSec = macroTab:AddSection("Saved Macros")
@@ -4484,6 +4605,7 @@ local function init()
             local line
             if mc.running then
                 line = string.format("PLAYING %d/%d", mc.stepNo, #mc.steps)
+                if mc.why and mc.why ~= "" then line = line .. "\n" .. mc.why end
             elseif mc.play then
                 line = IN_MATCH and "ARMED" or "ARMED (waits for a match)"
             elseif mc.rec then
