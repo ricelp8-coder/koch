@@ -48,12 +48,20 @@ local function Full(i)
 end
 
 local t0 = os.clock()
+local Trail = {}
+local function Stage(text)
+	Trail[#Trail + 1] = string.format("%7.1fs  %s", os.clock() - t0, text)
+	if #Trail > 60 then table.remove(Trail, 1) end
+	pcall(writefile, ROOT .. "/_progress.txt", "last line = where the dumper was when it died\n" .. table.concat(Trail, "\n"))
+end
+Stage("start")
 Notify("Dump started")
 
 local Remotes, RemoteObjs, RemoteSet, Interactables, Scripts = {}, {}, {}, {}, {}
 local REMOTE = { RemoteEvent = true, RemoteFunction = true, UnreliableRemoteEvent = true }
 local PromptCount, ClickCount = 0, 0
 
+Stage("scan descendants")
 local all = game:GetDescendants()
 for n, i in ipairs(all) do
 	if n % 20000 == 0 then task.wait() end
@@ -120,8 +128,10 @@ local function WriteRemotes()
 	end
 	Write("remotes.txt", table.concat(lines, "\n"))
 end
+Stage("remotes.txt")
 pcall(WriteRemotes)
 
+Stage("tree.txt")
 local Lines = {}
 local function Walk(inst, depth, max)
 	if #Lines >= TREE_LINE_LIMIT then return end
@@ -196,6 +206,7 @@ local function Work()
 	end
 end
 
+Stage("decompile " .. #Scripts .. " scripts")
 for _ = 1, WORKERS do task.spawn(Work) end
 while done < #Scripts do task.wait(0.5) end
 
@@ -203,8 +214,8 @@ local ordered = {}
 for i = 1, #Scripts do ordered[#ordered + 1] = Index[i] or "?" end
 Write("scripts/_index.txt", table.concat(ordered, "\n"))
 
-local ModuleOk, ModuleTotal = 0, 0
 if GETGC and getgc then
+	Stage("getgc")
 	pcall(function()
 		for n, v in ipairs(getgc(false)) do
 			if n % 4000 == 0 then task.wait() end
@@ -218,66 +229,7 @@ if GETGC and getgc then
 	if GcExtra > 0 then pcall(WriteRemotes) end
 end
 
-if MODULES and getloadedmodules then
-	pcall(function() if not isfolder(ROOT .. "/modules") then makefolder(ROOT .. "/modules") end end)
-	local function Dump(v, depth, seen, indent)
-		if type(v) ~= "table" then
-			local t = typeof(v)
-			if t == "string" then return HttpService:JSONEncode(#v > 200 and v:sub(1, 200) .. "..." or v) end
-			if t == "function" then return '"<function ' .. Describe(v) .. '>"' end
-			if t == "Instance" then return '"<' .. v.ClassName .. "> " .. Full(v) .. '"' end
-			return tostring(v)
-		end
-		if seen[v] then return '"<cycle>"' end
-		if depth >= MODULE_DEPTH then return "{...}" end
-		seen[v] = true
-		local keys = {}
-		for k in pairs(v) do keys[#keys + 1] = k end
-		table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
-		local out = { "{" }
-		for n, k in ipairs(keys) do
-			if n > 200 then out[#out + 1] = indent .. "  more keys" break end
-			local key = (type(k) == "string" and k:match("^[%a_][%w_]*$")) and k or ("[" .. Dump(k, depth + 1, seen, "") .. "]")
-			out[#out + 1] = indent .. "  " .. key .. " = " .. Dump(v[k], depth + 1, seen, indent .. "  ") .. ","
-		end
-		out[#out + 1] = indent .. "}"
-		seen[v] = nil
-		return table.concat(out, "\n")
-	end
-	local mods = {}
-	pcall(function()
-		for _, m in ipairs(getloadedmodules()) do
-			if typeof(m) == "Instance" and m:IsA("ModuleScript") then
-				local p = Full(m)
-				if not (p:find("^CoreGui") or p:find("^CorePackages")) then mods[#mods + 1] = m end
-			end
-		end
-	end)
-	ModuleTotal = #mods
-	local idx = {}
-	for _, m in ipairs(mods) do
-		local path = Full(m)
-		local finished, ok, data = false, false, nil
-		local th = task.spawn(function()
-			ok, data = pcall(require, m)
-			finished = true
-		end)
-		local waited = os.clock()
-		while not finished and os.clock() - waited < MODULE_TIMEOUT do task.wait() end
-		if not finished then pcall(task.cancel, th) end
-		if finished and ok then
-			local file = FileFor("module_" .. path, ".lua")
-			local okD, text = pcall(Dump, data, 0, {}, "")
-			Write("modules/" .. file, "-- " .. path .. " (runtime data)\nreturn " .. (okD and text or "nil"))
-			idx[#idx + 1] = path .. " -> " .. file
-			ModuleOk += 1
-		else
-			idx[#idx + 1] = path .. " -> failed"
-		end
-	end
-	Write("modules/_index.txt", table.concat(idx, "\n"))
-end
-
+Stage("remote_usage.txt")
 local Usage = {}
 local seen = {}
 for _, line in ipairs(Remotes) do
@@ -300,7 +252,8 @@ Write("remote_usage.txt", table.concat(Usage, "\n"))
 
 local executor = "Unknown"
 pcall(function() executor = tostring((identifyexecutor())) end)
-Write("info.txt", table.concat({
+local ModuleOk, ModuleTotal, ModuleState = 0, 0, "not started"
+local function WriteInfo() Write("info.txt", table.concat({
 	"game: " .. GameName,
 	"placeId: " .. game.PlaceId,
 	"gameId: " .. game.GameId,
@@ -309,14 +262,17 @@ Write("info.txt", table.concat({
 	"executor: " .. executor,
 	"date: " .. os.date("%Y-%m-%d %H:%M:%S"),
 	string.format("remotes: %d (getgc extra: %d) | prompts: %d | clickdetectors: %d", #Remotes, GcExtra, PromptCount, ClickCount),
-	string.format("module data: %d / %d", ModuleOk, ModuleTotal),
+	string.format("module data: %d / %d (%s)", ModuleOk, ModuleTotal, ModuleState),
 	"signatures: " .. (SIGNATURES and "incoming" or "off") .. ", outgoing hook: " .. (HOOK_OUTGOING and "on" or "off"),
 	string.format("scripts: %d decompiled / %d candidates", decompiled, #Scripts),
 	string.format("took: %.1fs", os.clock() - t0),
-}, "\n"))
+}, "\n")) end
+Stage("info.txt")
+WriteInfo()
 
 local KeepRunning = false
 if SIGNATURES then
+	Stage("signatures hook")
 	local Sig, Dirty = {}, false
 	local function Types(...)
 		local n = select("#", ...)
@@ -422,5 +378,76 @@ if SIGNATURES then
 	Write("signatures.txt", "incoming only" .. (HOOK_OUTGOING and (hooked and ", outgoing hook installed" or ", outgoing hook FAILED") or ", outgoing hook off") .. ", waiting for remote traffic (flushes every 5s)")
 end
 
+Stage("modules")
+if MODULES and getloadedmodules then
+	pcall(function() if not isfolder(ROOT .. "/modules") then makefolder(ROOT .. "/modules") end end)
+	local function Dump(v, depth, seen, indent)
+		if type(v) ~= "table" then
+			local t = typeof(v)
+			if t == "string" then return HttpService:JSONEncode(#v > 200 and v:sub(1, 200) .. "..." or v) end
+			if t == "function" then return '"<function ' .. Describe(v) .. '>"' end
+			if t == "Instance" then return '"<' .. v.ClassName .. "> " .. Full(v) .. '"' end
+			return tostring(v)
+		end
+		if seen[v] then return '"<cycle>"' end
+		if depth >= MODULE_DEPTH then return "{...}" end
+		seen[v] = true
+		local keys = {}
+		for k in next, v do keys[#keys + 1] = k end
+		table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+		local out = { "{" }
+		for n, k in ipairs(keys) do
+			if n > 200 then out[#out + 1] = indent .. "  more keys" break end
+			local key = (type(k) == "string" and k:match("^[%a_][%w_]*$")) and k or ("[" .. Dump(k, depth + 1, seen, "") .. "]")
+			out[#out + 1] = indent .. "  " .. key .. " = " .. Dump(rawget(v, k), depth + 1, seen, indent .. "  ") .. ","
+		end
+		out[#out + 1] = indent .. "}"
+		seen[v] = nil
+		return table.concat(out, "\n")
+	end
+	local mods = {}
+	pcall(function()
+		for _, m in ipairs(getloadedmodules()) do
+			if typeof(m) == "Instance" and m:IsA("ModuleScript") then
+				local p = Full(m)
+				if not (p:find("^CoreGui") or p:find("^CorePackages")) then mods[#mods + 1] = m end
+			end
+		end
+	end)
+	ModuleTotal = #mods
+	Stage("modules: " .. #mods .. " loaded")
+	local idx = {}
+	ModuleState = "running"
+	for n, m in ipairs(mods) do
+		local path = Full(m)
+		Stage(string.format("module %d/%d require %s", n, #mods, path))
+		local finished, ok, data = false, false, nil
+		task.spawn(function()
+			ok, data = pcall(require, m)
+			finished = true
+		end)
+		local waited = os.clock()
+		while not finished and os.clock() - waited < MODULE_TIMEOUT do task.wait() end
+		if finished and ok then
+			Stage(string.format("module %d/%d dump %s (%s)", n, #mods, path, typeof(data)))
+			local file = FileFor("module_" .. path, ".lua")
+			local okD, text = pcall(Dump, data, 0, {}, "")
+			Write("modules/" .. file, "-- " .. path .. " (runtime data)\nreturn " .. (okD and text or ("nil -- dump error: " .. tostring(text))))
+			idx[#idx + 1] = path .. " -> " .. file
+			ModuleOk += 1
+		elseif finished then
+			idx[#idx + 1] = path .. " -> require error: " .. tostring(data)
+		else
+			idx[#idx + 1] = path .. " -> require still yielding after " .. MODULE_TIMEOUT .. "s, skipped"
+		end
+		if n % 25 == 0 then Write("modules/_index.txt", table.concat(idx, "\n")) end
+		if n % 10 == 0 then task.wait() end
+	end
+	Write("modules/_index.txt", table.concat(idx, "\n"))
+	ModuleState = "done"
+end
+
+WriteInfo()
+Stage("done")
 Notify(string.format("Dump finished in %.0fs: %d remotes, %d scripts. Folder: %s", os.clock() - t0, #Remotes, decompiled, ROOT))
 if not KeepRunning then env.__DiamondDumperRunning = nil end
