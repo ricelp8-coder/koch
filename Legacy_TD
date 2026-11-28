@@ -2975,7 +2975,8 @@ function MX.place(s, myMatch)
         end
         local before = money()
         local calledAt = os.clock()
-        local sent, perr = NET.place(s.n, p, s.pr)
+        -- recorded third value (likely rotation) is ignored: the server rejects anything but 1, old macros had 3
+        local sent, perr = NET.place(s.n, p, 1)
         DBG.why("place: sent ok=" .. tostring(sent) .. " err=" .. tostring(perr) .. " money=" .. tostring(before))
         MX.touch(0.15)
         firstCalledAt = firstCalledAt or calledAt
