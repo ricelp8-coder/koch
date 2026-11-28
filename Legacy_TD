@@ -890,7 +890,7 @@ local mc = {
     wave = 0, matchId = 0, ranMatch = nil, stepNo = 0,
     steps = {},
     stamps = {Place = {}, Upgrade = {}, Sell = {}, Target = {}},
-    reg = {}, keyN = 0, claim = {}, k2pos = {}, hookBeat = 0, hookMiss = false,
+    reg = {}, keyN = 0, claim = {}, k2pos = {}, k2m = {}, kFail = {}, hookBeat = 0, hookMiss = false,
     autoSave = true, initDone = false, finalSeen = false,
     spend = nil, nextAt = 0, warnedField = false, warnedHotbar = {},
 }
@@ -943,6 +943,7 @@ local function isBarrier(w)
 end
 
 local DBG
+local NET
 local MD = {}
 function MD.folder() return RS:FindFirstChild("MatchData") end
 function MD.obj(name)
@@ -1176,6 +1177,7 @@ function GU.vote(mode)
     return GU.press(b)
 end
 function GU.skip()
+    NET.expectCmd("VoteSkipWave", nil)
     return GU.press(path(pg, "Match/TopFrame/SkipWave"))
 end
 function GU.inspect(m)
@@ -1210,6 +1212,7 @@ end
 function GU.tower(ev, m)
     return GU.locked(function()
         if not GU.inspect(m) then return false end
+        NET.expectCmd(ev, m)
         return GU.press(path(pg, TOWER_BTN[ev]))
     end)
 end
@@ -1324,6 +1327,7 @@ function GU.route(ev, a, ...)
     return nil
 end
 function FW.fire(ev, ...)
+    if NET.direct(ev, ...) then return true end
     local r = GU.route(ev, ...)
     if r ~= nil then return r end
     warn("[ld] no game button for " .. tostring(ev) .. ", skipped")
@@ -1939,7 +1943,11 @@ function TR.live(e, m)
     if e == nil or e.gone ~= nil or m.Parent == nil then return false end
     local f = TW.folder()
     if f and m.Parent ~= f and not m:IsDescendantOf(workspace) then return false end
-    if e.away and os.clock() - (e.awayAt or 0) > 20 then return false end
+    if e.away and os.clock() - (e.awayAt or 0) > 20 then
+        -- a stun parks the unit in workspace.StunnedTroops until it ends (or a Medic frees it): keep it
+        local sf = workspace:FindFirstChild("StunnedTroops")
+        if not (sf and m:IsDescendantOf(sf)) then return false end
+    end
     return true
 end
 function TR.purge(all)
@@ -1979,8 +1987,8 @@ function TR.add(m)
     if not pos then return end
     local e = {pos = pos, name = m.Name, at = os.clock()}
     mc.reg[m] = e
-    local lv = m:FindFirstChild("TroopLevel")
-    if lv then
+    local function hookLv(lv)
+        if not lv then return end
         e.lv = tonumber(lv.Value) or 1
         lv.Changed:Connect(function()
             if not alive() then return end
@@ -1989,6 +1997,8 @@ function TR.add(m)
             if e.lv > old and mc.cb.upgrade then pcall(mc.cb.upgrade, m, e, old) end
         end)
     end
+    local lv0 = m:FindFirstChild("TroopLevel")
+    if lv0 then hookLv(lv0) else task.spawn(function() hookLv(m:WaitForChild("TroopLevel", 5)) end) end
     local tg = m:FindFirstChild("TroopTarget")
     if tg then
         tg.Changed:Connect(function()
@@ -2012,6 +2022,8 @@ function TR.removed(m)
     if not e or e.gone then return end
     task.delay(0.1, function()
         if mc.reg[m] ~= e or e.gone then return end
+        local f = TW.folder()
+        if f and m.Parent == f then return end
         if m.Parent ~= nil and m:IsDescendantOf(workspace) then
             e.away, e.awayAt = true, os.clock()
             return
@@ -2120,7 +2132,7 @@ function MT.newMatch()
     mc.wave = 0
     if mc.whReset then mc.whReset() end
     MT.clearStamps()
-    mc.claim, mc.k2pos, mc.spend, mc.nextAt = {}, {}, nil, 0
+    mc.claim, mc.k2pos, mc.k2m, mc.kFail, mc.spend, mc.nextAt = {}, {}, {}, {}, nil, 0
     mc.finalSeen = false
     pcall(TR.purge, true)
     st.farmSoldMatch, st.waveStart, st.matchStart, st.matchMode = nil, nil, nil, nil
@@ -2177,6 +2189,7 @@ function MT.trySkip()
         st.skipKey, st.skipTries, st.skipAt, st.skipReady, st.skipSeen, st.skipHold = key, 0, 0, now, false, nil
     end
     if MT.skipVoted() then
+        if not st.skipSeen then NET.cmdOk("VoteSkipWave") end
         st.skipSeen = true
         return
     end
@@ -2195,6 +2208,7 @@ function MT.trySkip()
     if st.skipTries >= 5 or now - st.skipAt < MT.skipGap(w) then return end
     if now - st.skipReady < (tonumber(cfg.skipDelay) or 0) then return end
     if not FW.net() then return end
+    if st.skipTries > 0 then NET.cmdFail("VoteSkipWave") end
     st.skipTries = st.skipTries + 1
     st.skipAt = now
     MT.fireSkip()
@@ -2622,7 +2636,7 @@ task.spawn(function()
         DBG.flush()
     end
 end)
-local NET = {sent = {}}
+NET = {sent = {}, cmd = {}, cmdMiss = {}}
 NET.index, NET.sig = 31, "---UUFUUUUUUUUUFUUUUUFUUUFUFUUUUUFUFUUFUUFUFUUUUUUUU"
 NET.store = UI.MakeStore("LegacyTD/Net", "ld_net_mem")
 NET.routes = NET.store.read("routes") or {}
@@ -2699,8 +2713,9 @@ function NET.waitLearn(myMatch)
     return false
 end
 function NET.hook()
-    if NET.hooked ~= nil or type(getgc) ~= "function" then return end
+    if NET.hooked ~= nil then return end
     NET.hooked = false
+    if type(getgc) ~= "function" then return end
     local ok, all = pcall(getgc, true)
     if not ok or type(all) ~= "table" then return end
     genv.__ldNetW = genv.__ldNetW or setmetatable({}, {__mode = "k"})
@@ -2712,6 +2727,7 @@ function NET.hook()
             local cur = rawget(t, "addToQueue")
             local base = W[cur] or cur
             local function wrapper(id, data)
+                if type(data) == "table" and type(id) == "string" and alive() and NET.expect then pcall(NET.seeCmd, id, data) end
                 if type(data) == "table" and type(id) == "string" and alive() then
                     local name, pos = rawget(data, 1), rawget(data, 2)
                     if type(name) == "string" and typeof(pos) == "Vector3" then
@@ -2755,6 +2771,66 @@ function NET.place(name, pos, param)
     NET.lastAt = os.clock()
     return pcall(function() remote:FireServer({{name, pos, tonumber(param) or 1}, id}) end)
 end
+-- Upgrade, sell, target and skip: the game sends Network.Fire(name, model) / Fire("VoteSkipWave") through the same
+-- BridgeNet2 queue. Their ids are reshuffled on every server and their slots in identifierStorage are not stable
+-- (skip was seen on #50 and #51), so each id is learned on this server from the first press of the game's own button
+-- and then sent directly. A direct send that shows no effect drops the id and the next try goes through the UI again.
+local CMD_ARG = {UpgradeTroop = true, SellTroop = true, ChangeTargetting = true, VoteSkipWave = false}
+function NET.expectCmd(ev, arg)
+    if CMD_ARG[ev] == nil then return end
+    NET.expect = {ev = ev, arg = arg, at = os.clock()}
+end
+function NET.seeCmd(id, data)
+    local ex = NET.expect
+    if not ex or os.clock() - ex.at > 0.5 then return end
+    local a1 = rawget(data, 1)
+    local hit
+    if CMD_ARG[ex.ev] then hit = a1 ~= nil and a1 == ex.arg and rawget(data, 2) == nil
+    else hit = next(data) == nil end
+    if not hit then return end
+    NET.expect = nil
+    local old = NET.cmd[ex.ev]
+    NET.cmd[ex.ev] = {id = id, job = game.JobId}
+    NET.cmdMiss[ex.ev] = 0
+    if not old or old.id ~= id then DBG.log("NET learned " .. ex.ev .. " id=" .. string.format("%q", id)) end
+end
+function NET.cmdId(ev)
+    local c = NET.cmd[ev]
+    if not c then return nil end
+    if c.job == game.JobId then
+        local st = RS:FindFirstChild("identifierStorage")
+        if st then
+            for _, v in ipairs(st:GetChildren()) do
+                if v:IsA("StringValue") and v.Value == c.id then return c.id end
+            end
+        end
+    end
+    NET.cmd[ev] = nil
+    return nil
+end
+function NET.direct(ev, ...)
+    if CMD_ARG[ev] == nil then return false end
+    local id = NET.cmdId(ev)
+    local remote = RS:FindFirstChild("dataRemoteEvent")
+    if not (id and remote) then return false end
+    local arg = ...
+    if CMD_ARG[ev] and not (typeof(arg) == "Instance" and arg.Parent) then return false end
+    local data = CMD_ARG[ev] and {arg} or {}
+    local ok = pcall(function() remote:FireServer({data, id}) end)
+    if ok then NET.lastDirect = {ev = ev, at = os.clock()} end
+    return ok
+end
+-- called when an action showed no effect: if it went out directly, count it; two misses in a row drop the id
+function NET.cmdFail(ev)
+    local ld = NET.lastDirect
+    if not (ld and ld.ev == ev and os.clock() - ld.at < 10) then return end
+    NET.cmdMiss[ev] = (NET.cmdMiss[ev] or 0) + 1
+    if NET.cmdMiss[ev] >= 2 then
+        DBG.log("NET dropped " .. ev .. " after " .. NET.cmdMiss[ev] .. " direct sends without effect")
+        NET.cmd[ev], NET.cmdMiss[ev] = nil, 0
+    end
+end
+function NET.cmdOk(ev) NET.cmdMiss[ev] = 0 end
 task.delay(3, function()
     if alive() then NET.hook() end
 end)
@@ -2799,9 +2875,38 @@ end
 function MX.cadence(myMatch)
     return waitUntil(function() return os.clock() >= mc.nextAt end, 3, myMatch, 0.02)
 end
+-- models bound to other keys; a step never picks those up by position
+function MX.others(k)
+    local skip = {}
+    for k2, m in pairs(mc.k2m) do
+        if k2 ~= k then skip[m] = true end
+    end
+    return skip
+end
+function MX.bound(s)
+    local m = s.k and mc.k2m[s.k]
+    if not m then return nil end
+    local e = mc.reg[m]
+    if e and TR.live(e, m) then return m, e end
+    return nil
+end
 function MX.find(s)
+    local m, e = MX.bound(s)
+    if m then return m, e end
+    if s.k and mc.kFail[s.k] then return nil end
+    if s.k and mc.k2m[s.k] then
+        local old = mc.k2m[s.k]
+        if old.Parent ~= nil and old:IsDescendantOf(workspace) then return nil end
+        mc.k2m[s.k] = nil
+    end
     local pos = (s.k and mc.k2pos[s.k]) or a2v(s.p)
-    return TR.at(pos, s.n)
+    return TR.at(pos, s.n, MX.others(s.k))
+end
+function MX.bind(s, m, pos)
+    if not s.k then return end
+    mc.k2pos[s.k] = pos
+    mc.k2m[s.k] = m
+    mc.kFail[s.k] = nil
 end
 function MX.findWait(s, myMatch, timeout)
     local m, e = MX.find(s)
@@ -2812,24 +2917,42 @@ function MX.findWait(s, myMatch, timeout)
     end, timeout or 2.5, myMatch, 0.05)
     return m, e
 end
+-- the unit our placement produced: at the point, or else the nearest unclaimed same-name unit that appeared since
+function MX.landed(s, p, since)
+    local nm, ne = TR.at(p, s.n, mc.claim)
+    if nm then return nm, ne end
+    local bestD
+    for m3, e3 in pairs(mc.reg) do
+        if TR.live(e3, m3) and e3.name == s.n and not mc.claim[m3] and e3.at >= since - 0.2 then
+            local d = xzDist(TW.pos(m3) or e3.pos, p)
+            if d < 8 and (not bestD or d < bestD) then nm, ne, bestD = m3, e3, d end
+        end
+    end
+    return nm, ne
+end
+function MX.placeFail(s)
+    if s.k and not mc.k2m[s.k] then mc.kFail[s.k] = true end
+    return false
+end
 function MX.place(s, myMatch)
     local p = a2v(s.p)
     local have, he = TR.at(p, s.n, mc.claim)
     if have then
         DBG.log("  place: already there -> " .. DBG.near(s))
         mc.claim[have] = true
-        if s.k then mc.k2pos[s.k] = he.pos end
+        MX.bind(s, have, he.pos)
         return true, have
     end
-    if not s.n then return false end
+    if not s.n then return MX.placeFail(s) end
     local attempts, moneyFails, relearned, stuckAt = 0, 0, false, nil
-    if not NET.key() and not NET.waitLearn(myMatch) then return false end
+    local firstCalledAt
+    if not NET.key() and not NET.waitLearn(myMatch) then return MX.placeFail(s) end
     while same(myMatch) do
         local there, te = TR.at(p, s.n, mc.claim)
         if there then
             DBG.log("  place: found in loop -> " .. DBG.near(s))
             mc.claim[there] = true
-            if s.k then mc.k2pos[s.k] = te.pos end
+            MX.bind(s, there, te.pos)
             return true, there
         end
         local margin = 1 + 0.03 * math.min(moneyFails, 10)
@@ -2846,7 +2969,7 @@ function MX.place(s, myMatch)
             local m2, e2 = TR.at(p, s.n, mc.claim)
             if m2 then
                 mc.claim[m2] = true
-                if s.k then mc.k2pos[s.k] = e2.pos end
+                MX.bind(s, m2, e2.pos)
                 return true, m2
             end
         end
@@ -2855,32 +2978,21 @@ function MX.place(s, myMatch)
         local sent, perr = NET.place(s.n, p, s.pr)
         DBG.why("place: sent ok=" .. tostring(sent) .. " err=" .. tostring(perr) .. " money=" .. tostring(before))
         MX.touch(0.15)
+        firstCalledAt = firstCalledAt or calledAt
         local nm, ne
         if sent then
+            -- one window long enough for a laggy server; the placement may still land after the money check
             waitUntil(function()
-                nm, ne = TR.at(p, s.n, mc.claim)
-                if not nm then
-                    for m3, e3 in pairs(mc.reg) do
-                        if TR.live(e3, m3) and e3.name == s.n and not mc.claim[m3] and e3.at >= calledAt - 0.2 then
-                            nm, ne = m3, e3
-                        end
-                    end
-                end
+                nm, ne = MX.landed(s, p, firstCalledAt)
                 return nm ~= nil
-            end, 6, myMatch, 0.05)
-            if not nm and price > 0 and money() <= before - price * 0.8 then
-                waitUntil(function()
-                    nm, ne = TR.at(p, s.n, mc.claim)
-                    return nm ~= nil
-                end, 10, myMatch, 0.1)
-            end
+            end, 12, myMatch, 0.05)
         end
         if nm then
             NET.okJob = game.JobId
             mc.claim[nm] = true
             MX.reserve(before, price)
             local live = TW.pos(nm) or ne.pos
-            if s.k then mc.k2pos[s.k] = live end
+            MX.bind(s, nm, live)
             return true, nm
         end
         mc.spend = nil
@@ -2893,11 +3005,11 @@ function MX.place(s, myMatch)
             DBG.why("place: rejected x" .. attempts .. " okJob=" .. tostring(NET.okJob == game.JobId))
             stuckAt = stuckAt or os.clock()
             if NET.okJob == game.JobId or relearned then
-                if MX.stuckOut(stuckAt, tostring(s.n) .. " place") then return false end
+                if MX.stuckOut(stuckAt, tostring(s.n) .. " place") then return MX.placeFail(s) end
             elseif attempts >= 3 then
                 relearned, attempts = true, 0
                 NET.forget()
-                if not NET.waitLearn(myMatch) then return false end
+                if not NET.waitLearn(myMatch) then return MX.placeFail(s) end
                 stuckAt = os.clock()
             end
             if not sleep(MX.backoff(attempts), myMatch) then return false end
@@ -2924,10 +3036,14 @@ function MX.awayWait(m, myMatch)
     end, MX.STUCK_MAX, myMatch, 0.1)
 end
 function MX.maxLv(s)
+    local bm = MX.bound(s)
+    if bm then return TW.level(bm) end
+    if s.k and (mc.kFail[s.k] or mc.k2m[s.k]) then return 0 end
+    local skip = MX.others(s.k)
     local pos = (s.k and mc.k2pos[s.k]) or a2v(s.p)
     local top = 0
     for m, e in pairs(mc.reg) do
-        if TR.live(e, m) and (not s.n or e.name == s.n) then
+        if TR.live(e, m) and not skip[m] and (not s.n or e.name == s.n) then
             local p = TW.pos(m) or e.pos
             if xzDist(p, pos) < 1.5 and math.abs(p.Y - pos.Y) < 12 then
                 top = math.max(top, TW.level(m))
@@ -2984,9 +3100,11 @@ function MX.upgrade(s, myMatch)
         end
         if up then
             MX.reserve(before, price)
+            NET.cmdOk("UpgradeTroop")
             misses, moneyFails, stuckAt = 0, 0, nil
         else
             mc.spend = nil
+            if money() >= price then NET.cmdFail("UpgradeTroop") end
             DBG.log("  upgrade: no level change | money " .. tostring(before) .. " -> " .. tostring(money()) .. " | " .. DBG.near(s))
             if money() < price then
                 moneyFails = moneyFails + 1
@@ -3005,13 +3123,25 @@ function MX.sell(s, myMatch)
     local tries, stuckAt = 0, nil
     while same(myMatch) do
         local m = MX.findWait(s, myMatch, 2)
-        if not m then DBG.log("  sell: unit not found (treated as sold) | " .. DBG.near(s)) return true end
+        if not m then
+            local old = s.k and mc.k2m[s.k]
+            if old and old.Parent ~= nil and old:IsDescendantOf(workspace) then
+                DBG.log("  sell: bound unit not live but still in workspace, waiting | " .. DBG.near(s))
+                stuckAt = stuckAt or os.clock()
+                if MX.stuckOut(stuckAt, "Sell") then return false end
+                if not sleep(1, myMatch) then return false end
+                continue
+            end
+            DBG.log("  sell: unit not found (treated as sold) | " .. DBG.near(s))
+            return true
+        end
         DBG.why("sell: away wait")
         if not MX.awayWait(m, myMatch) then return false end
         local fr = FW.fire("SellTroop", m)
         DBG.why("sell: fired res=" .. tostring(fr) .. " try " .. tries)
         MX.touch(0.3)
-        if waitUntil(function() return MX.find(s) == nil end, 2, myMatch, 0.03) then return true end
+        if waitUntil(function() return MX.find(s) == nil end, 2, myMatch, 0.03) then NET.cmdOk("SellTroop") return true end
+        NET.cmdFail("SellTroop")
         tries = tries + 1
         stuckAt = stuckAt or os.clock()
         if MX.stuckOut(stuckAt, "Sell") then return false end
@@ -3039,8 +3169,10 @@ function MX.target(s, myMatch)
         end, 2, myMatch, 0.04)
         if moved then
             clicks = clicks + 1
+            NET.cmdOk("ChangeTargetting")
             tries, stuckAt = 0, nil
         else
+            NET.cmdFail("ChangeTargetting")
             tries = tries + 1
             stuckAt = stuckAt or os.clock()
             if MX.stuckOut(stuckAt, "Target") then return false end
