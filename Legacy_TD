@@ -2831,6 +2831,27 @@ function NET.cmdFail(ev)
     end
 end
 function NET.cmdOk(ev) NET.cmdMiss[ev] = 0 end
+-- server notifications ("Successfully placed...", errors) go to the debug log: they say why an action was refused
+task.spawn(function()
+    local dre = RS:WaitForChild("dataRemoteEvent", 60)
+    if not dre then return end
+    dre.OnClientEvent:Connect(function(pk)
+        if not (alive() and DBG.on and type(pk) == "table") then return end
+        pcall(function()
+            for _, list in next, pk do
+                if type(list) == "table" then
+                    for _, d in next, list do
+                        local kind, info = type(d) == "table" and rawget(d, 1), type(d) == "table" and rawget(d, 3)
+                        local text = type(info) == "table" and rawget(info, "Text")
+                        if type(kind) == "string" and kind:find("Notification", 1, true) and type(text) == "string" then
+                            DBG.log("SERVER " .. kind .. ": " .. text)
+                        end
+                    end
+                end
+            end
+        end)
+    end)
+end)
 task.delay(3, function()
     if alive() then NET.hook() end
 end)
@@ -2930,6 +2951,43 @@ function MX.landed(s, p, since)
     end
     return nm, ne
 end
+MX.NUDGE = {{1.5, 0}, {-1.5, 0}, {0, 1.5}, {0, -1.5}, {1.5, 1.5}, {-1.5, -1.5}, {1.5, -1.5}, {-1.5, 1.5}, {2.5, 0}, {-2.5, 0}, {0, 2.5}, {0, -2.5}}
+-- everything near a point that could block a placement: any player's troops, players, other models
+function MX.around(p)
+    local out = {}
+    local tf = TW.folder()
+    for _, m in ipairs(tf and tf:GetChildren() or {}) do
+        local mp = TW.pos(m)
+        if mp and xzDist(mp, p) < 6 then
+            local o = m:FindFirstChild("TroopOwner")
+            local ov = o and o.Value
+            out[#out + 1] = string.format("troop %s d=%.1f owner=%s", m.Name, xzDist(mp, p), ov == lp and "me" or tostring(ov))
+        end
+    end
+    local sf = workspace:FindFirstChild("StunnedTroops")
+    for _, m in ipairs(sf and sf:GetChildren() or {}) do
+        local mp = TW.pos(m)
+        if mp and xzDist(mp, p) < 6 then out[#out + 1] = string.format("stunned %s d=%.1f", m.Name, xzDist(mp, p)) end
+    end
+    local ok, parts = pcall(function()
+        local op = OverlapParams.new()
+        return workspace:GetPartBoundsInBox(CFrame.new(p), Vector3.new(4, 6, 4), op)
+    end)
+    if ok and type(parts) == "table" then
+        local seen = {}
+        for _, part in ipairs(parts) do
+            local top = part
+            while top.Parent and top.Parent ~= workspace do top = top.Parent end
+            local name = top.Name .. (top ~= part and ("/" .. part.Name) or "")
+            if not seen[name] and #out < 14 then
+                seen[name] = true
+                out[#out + 1] = "part " .. name
+            end
+        end
+    end
+    out[#out + 1] = "players=" .. #Players:GetPlayers()
+    return table.concat(out, " ; ")
+end
 function MX.placeFail(s)
     if s.k and not mc.k2m[s.k] then mc.kFail[s.k] = true end
     return false
@@ -2975,9 +3033,17 @@ function MX.place(s, myMatch)
         end
         local before = money()
         local calledAt = os.clock()
+        -- after two rejections with enough money the spot itself is blocked (another player's unit, an object):
+        -- try points around it, up to 2.5 studs away
+        local pTry = p
+        if attempts >= 2 then
+            local off = MX.NUDGE[((attempts - 2) % #MX.NUDGE) + 1]
+            pTry = p + Vector3.new(off[1], 0, off[2])
+            if attempts == 2 then flash(tostring(s.n) .. ": spot blocked, trying next to it", "Warning") end
+        end
         -- recorded third value (likely rotation) is ignored: the server rejects anything but 1, old macros had 3
-        local sent, perr = NET.place(s.n, p, 1)
-        DBG.why("place: sent ok=" .. tostring(sent) .. " err=" .. tostring(perr) .. " money=" .. tostring(before))
+        local sent, perr = NET.place(s.n, pTry, 1)
+        DBG.why("place: sent ok=" .. tostring(sent) .. " err=" .. tostring(perr) .. " money=" .. tostring(before) .. " at " .. (pTry == p and "point" or string.format("%+.1f,%+.1f", pTry.X - p.X, pTry.Z - p.Z)))
         MX.touch(0.15)
         firstCalledAt = firstCalledAt or calledAt
         local nm, ne
@@ -2998,6 +3064,7 @@ function MX.place(s, myMatch)
         end
         mc.spend = nil
         DBG.log("  place: no unit seen | money " .. tostring(before) .. " -> " .. tostring(money()) .. " | " .. DBG.near(s))
+        DBG.log("  place: around point: " .. MX.around(p))
         if money() < price then
             moneyFails = moneyFails + 1
             if not sleep(0.35 + 0.15 * math.min(moneyFails, 8), myMatch) then return false end
