@@ -1,1 +1,5 @@
 graphify-out/
+.claude/tools/node_modules/
+.claude/tools/package*.json
+.claude/map/*
+!.claude/map/KNOWLEDGE.md
