@@ -2177,6 +2177,7 @@ function MT.skipGap(wave)
 end
 function MT.trySkip()
     if not cfg.autoSkip or mc.finalSeen then return end
+    if mc.timeOwn == mc.matchId and mc.play then return end     -- Time replay: only the recorded skips
     if not MT.skipAvailable() then
         st.skipKey, st.skipTries, st.skipSeen, st.skipHold = nil, 0, false, nil
         return
@@ -2496,6 +2497,7 @@ local function recordStep(kind, key, pos, stamp, extra)
         ts = stamp and stamp.ts or os.clock(),
     }
     s.rt = math.max(0, s.ts - (mc.recT0 or s.ts))
+    if st.readyAt and mc.readyMatch == mc.matchId then s.pt = math.max(0, s.ts - st.readyAt) end
     for k, v in pairs(extra or {}) do s[k] = v end
     pushStep(s)
     return s
@@ -2951,7 +2953,114 @@ function MX.landed(s, p, since)
     end
     return nm, ne
 end
-MX.NUDGE = {{1.5, 0}, {-1.5, 0}, {0, 1.5}, {0, -1.5}, {1.5, 1.5}, {-1.5, -1.5}, {1.5, -1.5}, {-1.5, 1.5}, {2.5, 0}, {-2.5, 0}, {0, 2.5}, {0, -2.5}}
+-- a character standing on the spot blocks a placement in this game (Sorcerer/Cameraman do not care)
+MX.CLEAR_PLAYER = 3
+MX.CLEAR_TROOP = 1.4
+MX.QUICK = 2            -- no unit and no money taken after this many seconds = rejected
+MX.RINGS = {0.6, 1, 1.4, 1.8, 2.3, 2.9, 3.6, 4.5}
+genv.ld_badPr = genv.ld_badPr or {}
+function MX.rayParams()
+    local ex = {}
+    for _, n in ipairs({"Troops", "StunnedTroops"}) do
+        local f = workspace:FindFirstChild(n)
+        if f then ex[#ex + 1] = f end
+    end
+    for _, pl in ipairs(Players:GetPlayers()) do
+        if pl.Character then ex[#ex + 1] = pl.Character end
+    end
+    local rp = RaycastParams.new()
+    rp.FilterType = Enum.RaycastFilterType.Exclude
+    rp.FilterDescendantsInstances = ex
+    return rp
+end
+function MX.groundY(p, rp)
+    local ok, hit = pcall(function()
+        return workspace:Raycast(p + Vector3.new(0, 6, 0), Vector3.new(0, -40, 0), rp or MX.rayParams())
+    end)
+    return ok and hit and hit.Position.Y or nil
+end
+function MX.myRoot()
+    local ch = lp.Character
+    local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+    return ch and ch:FindFirstChild("HumanoidRootPart"), hum
+end
+-- step off the placement spot: walk a few studs away, teleport the last bit only if walking did not clear it
+function MX.clearSelf(p, myMatch)
+    local hrp, hum = MX.myRoot()
+    if not hrp or xzDist(hrp.Position, p) >= MX.CLEAR_PLAYER then return false end
+    local rp = MX.rayParams()
+    local away = Vector3.new(hrp.Position.X - p.X, 0, hrp.Position.Z - p.Z)
+    local a0 = away.Magnitude > 0.2 and math.atan2(away.Z, away.X) or 0
+    local hover = hrp.Position.Y - (MX.groundY(hrp.Position, rp) or (hrp.Position.Y - 3))
+    local dest
+    local g0 = MX.groundY(p, rp)
+    for _, turn in ipairs({0, 1, -1, 2, -2, 3, -3, 4}) do
+        local a = a0 + turn * math.pi / 4
+        local q = p + Vector3.new(math.cos(a) * 6, 0, math.sin(a) * 6)
+        local g = MX.groundY(q, rp)
+        if g and math.abs(g - (g0 or g)) < 4 then
+            dest = Vector3.new(q.X, g + hover, q.Z)
+            break
+        end
+    end
+    if not dest then return false end
+    DBG.log(string.format("  place: I stand on the spot (d=%.1f), moving off", xzDist(hrp.Position, p)))
+    if hum then pcall(function() hum:MoveTo(dest) end) end
+    waitUntil(function()
+        local r = MX.myRoot()
+        return not r or xzDist(r.Position, p) >= MX.CLEAR_PLAYER + 0.5
+    end, 1.5, myMatch, 0.05)
+    hrp = MX.myRoot()
+    if hrp and xzDist(hrp.Position, p) < MX.CLEAR_PLAYER then
+        pcall(function() hrp.CFrame = CFrame.new(dest) * (hrp.CFrame - hrp.CFrame.Position) end)
+        task.wait(0.15)
+    end
+    return true
+end
+-- free points around a blocked spot, closest first: same ground height, away from players and other units
+function MX.spots(p)
+    local rp = MX.rayParams()
+    local g0 = MX.groundY(p, rp)
+    local lift = g0 and (p.Y - g0) or 0
+    local people, units = {}, {}
+    for _, pl in ipairs(Players:GetPlayers()) do
+        local r = pl.Character and pl.Character:FindFirstChild("HumanoidRootPart")
+        if r then people[#people + 1] = r.Position end
+    end
+    for _, n in ipairs({"Troops", "StunnedTroops"}) do
+        local f = workspace:FindFirstChild(n)
+        for _, m in ipairs(f and f:GetChildren() or {}) do
+            local mp = TW.pos(m)
+            if mp and xzDist(mp, p) < 8 then units[#units + 1] = mp end
+        end
+    end
+    local out = {}
+    for _, r in ipairs(MX.RINGS) do
+        local n = r < 2 and 8 or 12
+        for k = 0, n - 1 do
+            local a = (k + (r * 3 % 1)) / n * 2 * math.pi
+            local q = p + Vector3.new(math.cos(a) * r, 0, math.sin(a) * r)
+            local ok = true
+            for _, b in ipairs(people) do
+                if xzDist(b, q) < MX.CLEAR_PLAYER then ok = false break end
+            end
+            if ok then
+                for _, u in ipairs(units) do
+                    if xzDist(u, q) < MX.CLEAR_TROOP then ok = false break end
+                end
+            end
+            if ok then
+                if g0 then
+                    local g = MX.groundY(q, rp)
+                    if g and math.abs(g - g0) < 0.75 then out[#out + 1] = Vector3.new(q.X, g + lift, q.Z) end
+                else
+                    out[#out + 1] = q
+                end
+            end
+        end
+    end
+    return out
+end
 -- everything near a point that could block a placement: any player's troops, players, other models
 function MX.around(p)
     local out = {}
@@ -3004,13 +3113,19 @@ function MX.place(s, myMatch)
     if not s.n then return MX.placeFail(s) end
     local attempts, moneyFails, relearned, stuckAt = 0, 0, false, nil
     local firstCalledAt
+    -- recorded third value is the rotation (1/3/5/7); if the server refuses it for this unit, 1 is used from then on
+    local recPr = tonumber(s.pr) or 1
+    local prKey = string.format("%s:%d:%d,%d", tostring(s.n), recPr, math.floor(p.X + 0.5), math.floor(p.Z + 0.5))
+    local pr = genv.ld_badPr[prKey] and 1 or recPr
+    local pTry, spots, si, warned = p, nil, 0, false
     if not NET.key() and not NET.waitLearn(myMatch) then return MX.placeFail(s) end
     while same(myMatch) do
         local there, te = TR.at(p, s.n, mc.claim)
+        if not there and firstCalledAt then there, te = MX.landed(s, p, firstCalledAt) end
         if there then
             DBG.log("  place: found in loop -> " .. DBG.near(s))
             mc.claim[there] = true
-            MX.bind(s, there, te.pos)
+            MX.bind(s, there, TW.pos(there) or te.pos)
             return true, there
         end
         local margin = 1 + 0.03 * math.min(moneyFails, 10)
@@ -3031,40 +3146,46 @@ function MX.place(s, myMatch)
                 return true, m2
             end
         end
+        MX.clearSelf(pTry, myMatch)
         local before = money()
         local calledAt = os.clock()
-        -- after two rejections with enough money the spot itself is blocked (another player's unit, an object):
-        -- try points around it, up to 2.5 studs away
-        local pTry = p
-        if attempts >= 2 then
-            local off = MX.NUDGE[((attempts - 2) % #MX.NUDGE) + 1]
-            pTry = p + Vector3.new(off[1], 0, off[2])
-            if attempts == 2 then flash(tostring(s.n) .. ": spot blocked, trying next to it", "Warning") end
-        end
-        -- recorded third value (likely rotation) is ignored: the server rejects anything but 1, old macros had 3
-        local sent, perr = NET.place(s.n, pTry, 1)
-        DBG.why("place: sent ok=" .. tostring(sent) .. " err=" .. tostring(perr) .. " money=" .. tostring(before) .. " at " .. (pTry == p and "point" or string.format("%+.1f,%+.1f", pTry.X - p.X, pTry.Z - p.Z)))
+        local sent, perr = NET.place(s.n, pTry, pr)
+        DBG.why(string.format("place: sent ok=%s err=%s money=%s pr=%d at %s", tostring(sent), tostring(perr), tostring(before), pr,
+            pTry == p and "point" or string.format("%+.1f,%+.1f", pTry.X - p.X, pTry.Z - p.Z)))
         MX.touch(0.15)
         firstCalledAt = firstCalledAt or calledAt
         local nm, ne
         if sent then
-            -- one window long enough for a laggy server; the placement may still land after the money check
+            -- quick verdict: the unit shows up, or the money is taken (laggy server: then wait the long window)
+            local spent = false
             waitUntil(function()
                 nm, ne = MX.landed(s, p, firstCalledAt)
-                return nm ~= nil
-            end, 12, myMatch, 0.05)
+                if nm then return true end
+                spent = price > 0 and money() <= before - price * 0.8
+                return spent
+            end, MX.QUICK, myMatch, 0.03)
+            if not nm and spent then
+                waitUntil(function()
+                    nm, ne = MX.landed(s, p, firstCalledAt)
+                    return nm ~= nil
+                end, 12, myMatch, 0.05)
+            end
         end
         if nm then
             NET.okJob = game.JobId
             mc.claim[nm] = true
             MX.reserve(before, price)
             local live = TW.pos(nm) or ne.pos
+            if pr ~= recPr and pTry == p then genv.ld_badPr[prKey] = true end
+            if pTry ~= p then
+                DBG.log(string.format("  place: landed %.1f studs from the recorded point", xzDist(live, p)))
+            end
             MX.bind(s, nm, live)
             return true, nm
         end
         mc.spend = nil
         DBG.log("  place: no unit seen | money " .. tostring(before) .. " -> " .. tostring(money()) .. " | " .. DBG.near(s))
-        DBG.log("  place: around point: " .. MX.around(p))
+        if attempts == 0 then DBG.log("  place: around point: " .. MX.around(p)) end
         if money() < price then
             moneyFails = moneyFails + 1
             if not sleep(0.35 + 0.15 * math.min(moneyFails, 8), myMatch) then return false end
@@ -3072,15 +3193,33 @@ function MX.place(s, myMatch)
             attempts = attempts + 1
             DBG.why("place: rejected x" .. attempts .. " okJob=" .. tostring(NET.okJob == game.JobId))
             stuckAt = stuckAt or os.clock()
-            if NET.okJob == game.JobId or relearned then
-                if MX.stuckOut(stuckAt, tostring(s.n) .. " place") then return MX.placeFail(s) end
-            elseif attempts >= 3 then
+            if NET.okJob ~= game.JobId and not relearned and attempts >= 3 then
+                -- nothing placed on this server yet: the learned request id may be wrong, learn it again first
                 relearned, attempts = true, 0
+                pTry, spots, si = p, nil, 0
                 NET.forget()
                 if not NET.waitLearn(myMatch) then return MX.placeFail(s) end
                 stuckAt = os.clock()
+            elseif pr ~= 1 and pTry == p then
+                pr = 1          -- rotation refused at the exact point: same point, default rotation
+            else
+                if not spots then
+                    spots, si = MX.spots(p), 0
+                    DBG.log("  place: " .. #spots .. " free points around")
+                end
+                si = si + 1
+                if spots[si] then
+                    pTry = spots[si]
+                    if not warned then
+                        warned = true
+                        flash(tostring(s.n) .. ": spot blocked, placing at the closest free point", "Warning")
+                    end
+                else
+                    pTry, spots, si = p, nil, 0     -- tried them all: start over, things may have moved
+                end
             end
-            if not sleep(MX.backoff(attempts), myMatch) then return false end
+            if MX.stuckOut(stuckAt, tostring(s.n) .. " place") then return MX.placeFail(s) end
+            if not sleep(0.05, myMatch) then return false end
         end
     end
     return false
@@ -3261,7 +3400,7 @@ function MX.skip(s, myMatch)
     if not same(myMatch) then return end
     local w = s.w or 0
     if w > 0 and mc.wave > w then return end
-    if cfg.autoSkip and not isBarrier(mc.wave) then return end
+    if cfg.autoSkip and not isBarrier(mc.wave) and not (mc.timeOwn == mc.matchId and mc.play) then return end
     if not MT.skipAvailable() then
         waitUntil(MT.skipAvailable, 20, myMatch, 0.05)
     end
@@ -3274,10 +3413,19 @@ local function gate(s, myMatch)
     local timed = mode == "Time"
     local hybrid = mode == "Hybrid"
     if s.t == "skip" and mode == "Money" then return false end
-    if timed and (s.w or 0) <= 0 and s.rt and mc.playT0 then
-        local due = math.max(0, s.rt - (mc.playRt0 or 0))
-        if not waitUntil(function() return mc.wave >= 1 or os.clock() - mc.playT0 >= due end, math.huge, myMatch) then
-            return false
+    if timed and (s.w or 0) <= 0 then
+        -- before wave 1: same delay after the match became ready as in the recording
+        local anchor, due
+        if s.pt and st.readyAt and mc.readyMatch == mc.matchId then
+            anchor, due = st.readyAt, s.pt
+        elseif s.rt and mc.playT0 then
+            anchor, due = mc.playT0, math.max(0, s.rt - (mc.playRt0 or 0))
+        end
+        if anchor then
+            DBG.why(string.format("gate: wait %.1fs after match start", due))
+            if not waitUntil(function() return mc.wave >= 1 or os.clock() - anchor >= due end, math.huge, myMatch, 0.02) then
+                return false
+            end
         end
     end
     if s.t == "sell" or s.t == "skip" or s.t == "act" or timed or hybrid then
@@ -3290,7 +3438,7 @@ local function gate(s, myMatch)
                 DBG.why(string.format("gate: wait %.1fs into wave %d", due, w))
                 local reached = waitUntil(function()
                     return mc.wave > w or (st.waveStart ~= nil and os.clock() - st.waveStart >= due)
-                end, math.huge, myMatch)
+                end, math.huge, myMatch, timed and 0.02 or nil)
                 if not reached then return false end
             end
         end
@@ -3323,6 +3471,10 @@ local function runPlayback(myMatch)
             end
         end
         if #missing > 0 then flash("Not in your loadout: " .. table.concat(missing, ", "), "Warning") end
+    end
+    if mc.replay == "Time" then
+        mc.timeOwn = myMatch
+        if cfg.autoSkip then flash("Time replay: Auto Skip paused, the macro's own skips are used") end
     end
     DBG.log(string.format("PLAY start match=%s macro=%s mode=%s steps=%d map=%s cur=%s", tostring(myMatch), tostring(mc.selected), tostring(mc.replay), #steps, tostring(mc.map), tostring(currentMap())))
     for i, s in ipairs(steps) do
@@ -3594,6 +3746,9 @@ local function matchReady()
     return os.clock() - st.bootAt > 15
 end
 local function playbackTick()
+    if mc.readyMatch ~= mc.matchId and not mc.finalSeen and matchReady() then
+        mc.readyMatch, st.readyAt = mc.matchId, os.clock()
+    end
     if mc.ok and mc.play and not mc.running and #mc.steps > 0 and mc.selected
         and mc.ranMatch ~= mc.matchId and not mc.finalSeen and matchReady()
         and mapGate() == "go" then

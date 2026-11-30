@@ -19,15 +19,20 @@
 - Packets: place `{name, Vector3, 1}` | upgrade `{Model}` | sell `{Model}` | target `{Model}` | skip `{}`.
   Game side: `Network.Fire("UpgradeTroop"|"SellTroop"|"ChangeTargetting", model)`, `Fire("VoteSkipWave")`.
   Auto skip in the game is client-side only.
-- Placement param (3rd element): always 1. A recorded 3 (also 5, 7) gets rejected by the server (Chef stopped placing).
+- Placement param (3rd element) is the rotation: 1/3/5/7. Replay sends the recorded one; if the server refuses it at the
+  exact point, it retries with 1 and caches that per unit+spot in `genv.ld_badPr`.
+- A character standing on the spot blocks the placement (Legacy only). `MX.clearSelf` walks off (MoveTo, CFrame fallback).
+  Still refused: `MX.spots` = free points around, closest first (rings 0.6..4.5, same ground height, clear of players/units).
+  Rejection verdict after `MX.QUICK`=2 s with no unit and no money taken; money taken = laggy server, wait up to 12 s.
 - Anti-cheat: a `__namecall` hook or a `newcclosure` wrapper made the server ignore actions. Only plain Lua wrappers over addToQueue.
 - `MultiboxFramework` is MoonSec-obfuscated: dumping its table crashes the client (Dumper skips it).
 - Stunned troops move to `workspace.StunnedTroops` (UTK has no stun protection below level 4); keep them alive in `TR.live`.
 - Macro v2: `{v=2, replay="Hybrid"|"Money"|"Time", map, steps=[{t,k,p,n,lv,pr,w,wt,rt,ts,m,c,mode}]}`.
   Macro keys are bound to models via `mc.k2m`; `mc.kFail` marks failed keys; reset in `MT.newMatch`.
 - Debug: `LegacyTD/debug.txt` via `DBG`, "Copy Debug Log" button, SNAP every 5 s. Server notifications are logged as `SERVER <kind>: <text>`.
-- OPEN: Chef T7 point (-49.97, 4.70, -99.94) is rejected (ok=true, plenty of money, "no unit seen"). `MX.around` logs what is
-  at the point and `MX.NUDGE` retries nearby after 2 rejections. Need a fresh debug.txt (look for `SERVER` and `around point:` lines).
+- Time replay: w=0 steps use `pt` (seconds after matchReady(), recorded since this change; old macros fall back to rt),
+  later steps wave + `wt` seconds into the wave. While a Time replay runs, Auto Skip is paused (`mc.timeOwn`) and the
+  recorded skips are used, so the match pace matches the recording.
 
 ## Dumper
 - `Stage(text)` writes `_progress.txt` (last line shows where it died). Order: scan, remotes.txt, tree, decompile, getgc,
