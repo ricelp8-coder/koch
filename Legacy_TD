@@ -820,8 +820,7 @@ local MAPS = {
     {id = "CameramanHQ", name = "Cameraman HQ"},
     {id = "ToiletHQ", name = "Toilet HQ"},
     {id = "PalmParadise", name = "Palm Paradise"},
-    {id = "PumpkinPatch", name = "Pumpkin Patch"},
-    {id = "TurkeyTown", name = "Turkey Town"},
+    {id = "NorthPole", name = "North Pole"},
 }
 local MAP_BY_NAME, MAP_BY_ID, MAP_NAMES = {}, {}, {}
 for i, m in ipairs(MAPS) do
@@ -829,7 +828,7 @@ for i, m in ipairs(MAPS) do
     MAP_BY_ID[m.id] = m
     MAP_NAMES[i] = m.name
 end
-local MODES = {"Easy", "Medium", "Hard", "Nightmare", "Endless"}
+local MODES = {"Easy", "Medium", "Hard", "Nightmare"}
 local END_ACTIONS = {"None", "Replay", "Lobby"}
 local function parseBarriers(txt)
     local set, list = {}, {}
@@ -866,6 +865,7 @@ local cfg = {
     summonDelay = 1.5,
     autoClaimQuests = false,
     autoTeleport = false,
+    autoLegacy = true,
     teleportMap = "Toilet City",
     teleportPlayers = 1,
     autoOpenCrate = false,
@@ -1489,21 +1489,44 @@ function LB.teleportStep()
     end
     if not best then return 2 end
     local pos = LB.standPos(best)
+    local area, base = LB.areaOf(best)
     LB.entered = best
     LB.startSent = 0
+    LB.tries = (LB.tries or 0) + 1
+    if LB.tries <= 3 or LB.tries % 10 == 0 then
+        local at = {}
+        for k, v in pairs(best:GetAttributes()) do at[#at + 1] = k .. "=" .. tostring(v) end
+        DBG.log(string.format("LIFT try %d: %s area=%s size=%s touch=%s collide=%s base=%s attrs{%s} me=%s",
+            LB.tries, best.Name, tostring(area and area.Position), tostring(area and area.Size), tostring(area and area.CanTouch),
+            tostring(area and area.CanCollide), tostring(base and base.Position), table.concat(at, ","), tostring(hrp.Position)))
+    end
     char:PivotTo(CFrame.new(pos))
-    local t0, nudged = os.clock(), false
-    while alive() and cfg.autoTeleport and os.clock() - t0 < 6 do
+    local t0, step = os.clock(), 0
+    while alive() and cfg.autoTeleport and os.clock() - t0 < 7 do
         if LB.lead and LB.lead.lift == best then return 0.3 end
-        if not nudged and os.clock() - t0 > 1.5 then
-            nudged = true
-            char:PivotTo(CFrame.new(pos + Vector3.new(1.5, 0, 0)))
-            task.wait(0.3)
-            char:PivotTo(CFrame.new(pos))
+        local dt = os.clock() - t0
+        if step == 0 and dt > 1.2 then
+            step = 1       -- a real touch on the area (the server may only listen to Touched)
+            if type(firetouchinterest) == "function" and area then
+                pcall(function()
+                    firetouchinterest(hrp, area, 0)
+                    task.wait(0.1)
+                    firetouchinterest(hrp, area, 1)
+                end)
+            end
+        elseif step == 1 and dt > 2.4 then
+            step = 2       -- step out and walk back in
+            char:PivotTo(CFrame.new(pos + Vector3.new(7, 0, 0)))
+            local hum = char:FindFirstChildOfClass("Humanoid")
+            if hum then pcall(function() hum:MoveTo(pos) end) end
+        elseif step == 2 and dt > 4.2 then
+            step = 3       -- stand in the middle of the area itself
+            if area then char:PivotTo(CFrame.new(area.Position + Vector3.new(0, 1, 0))) end
         end
         task.wait(0.1)
     end
     if LB.lead and LB.lead.lift == best then return 0.3 end
+    DBG.log("LIFT " .. best.Name .. ": no queue after 7s, trying another one")
     LB.cooldown[best] = os.clock() + 20
     LB.entered = nil
     return 1
@@ -1897,6 +1920,8 @@ function LB.init()
     pcall(function()
         net.Fired("QueueLeaderChanged"):Connect(function(lift, mapId, count, max, leader, voters, left)
             if not alive() then return end
+            DBG.log(string.format("QLC lift=%s map=%s n=%s/%s leader=%s me=%s", tostring(lift), tostring(mapId), tostring(count), tostring(max),
+                tostring(leader), tostring(leader == lp)))
             if leader == lp then
                 local newLift = not (LB.lead and LB.lead.lift == lift)
                 LB.lead = {lift = lift, map = mapId, n = count, max = max, voters = voters, left = left}
@@ -3921,7 +3946,7 @@ local optSec = mainTab:AddSection("Game Options")
 optSec:AddDropdown({
     Name = "Mode Vote", Flag = "mode", Options = MODES, Default = cfg.mode, Searchable = false,
     Callback = function(v)
-        cfg.mode = tostring(v)
+        cfg.mode = table.find(MODES, tostring(v)) and tostring(v) or "Hard"     -- Endless was removed from the vote
         st.voteTries = 0
     end,
 })
@@ -4004,6 +4029,11 @@ lobbySec:AddToggle({
             LB.leave()
         end
     end,
+})
+lobbySec:AddToggle({
+    Name = "Toilet Tower Defense: Go To Legacy", Flag = "autoLegacy", Default = true,
+    Tooltip = "In Toilet Tower Defense (same game id) presses Play on the Legacy mode and teleports to the Legacy lobby",
+    Callback = function(v) cfg.autoLegacy = v end,
 })
 lobbySec:AddDropdown({
     Name = "Map", Flag = "teleportMap", Options = MAP_NAMES, Default = cfg.teleportMap, Searchable = false,
@@ -4935,6 +4965,28 @@ local function initMatch()
         end)
     end
 end
+local TTD_PLACE, LEGACY_LOBBY = 13775256536, 93712201161812
+local function toLegacy()
+    task.wait(4)
+    local t0, tries, nextAt, said = os.clock(), 0, 0, false
+    while alive() and game.PlaceId == TTD_PLACE and cfg.autoLegacy and tries < 6 do
+        if os.clock() >= nextAt then
+            local btn = path(pg, "Lobby/GameModes/Modes/Legacy/Card/PlayButton")
+            if btn or os.clock() - t0 > 45 then
+                if not said then said = true flash("Toilet Tower Defense: going to the Legacy lobby", "Success") end
+                tries = tries + 1
+                -- the game's own button first (it fires TeleportToLegacyLobby); if that does nothing, teleport to the lobby place directly
+                local pressed = btn and GU.press(btn)
+                DBG.log("TTD->Legacy try " .. tries .. " pressed=" .. tostring(pressed))
+                if not pressed or tries >= 3 then
+                    pcall(function() TeleportService:Teleport(LEGACY_LOBBY, lp) end)
+                end
+                nextAt = os.clock() + 12
+            end
+        end
+        task.wait(0.5)
+    end
+end
 local function init()
     pcall(function()
         lp.OnTeleport:Connect(function(state)
@@ -4951,6 +5003,13 @@ local function init()
             if plr == lp then END.tp = false end
         end)
     end)
+    if game.PlaceId == TTD_PLACE then
+        task.spawn(function()
+            local ok, err = pcall(toLegacy)
+            if not ok then warn("[ld] toLegacy: " .. tostring(err)) end
+        end)
+        return
+    end
     FW.load()
     task.spawn(function()
         local n = 0

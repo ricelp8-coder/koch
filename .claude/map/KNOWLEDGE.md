@@ -34,6 +34,13 @@
   later steps wave + `wt` seconds into the wave. While a Time replay runs, Auto Skip is paused (`mc.timeOwn`) and the
   recorded skips are used, so the match pace matches the recording.
 
+- Places of GameId 4778845442: Legacy lobby 93712201161812, Legacy match 131703399727686, Toilet Tower Defense (main game,
+  has the same MultiboxFramework) 13775256536. In TTD `toLegacy` presses `Lobby/GameModes/Modes/Legacy/Card/PlayButton`
+  (the game fires `TeleportToLegacyLobby`), then falls back to `TeleportService:Teleport`. Toggle `autoLegacy`.
+- Lobby lifts: `workspace.Lifts.<MapId>` (4 copies per map, parts Area+Base), queue events via `QueueLeaderChanged`.
+  Current maps: ToiletCity, Desert, CameramanHQ, ToiletHQ, PalmParadise, NorthPole (Christmas). PumpkinPatch/TurkeyTown/Graveyard have no lifts.
+  Vote modes: Easy/Medium/Hard/Nightmare (Endless removed). Auto teleport logs `LIFT try ...` and `QLC ...` lines to debug.txt.
+
 ## Dumper
 - `Stage(text)` writes `_progress.txt` (last line shows where it died). Order: scan, remotes.txt, tree, decompile, getgc,
   remote_usage, info.txt, signatures hook, bridges, modules. `HOOK_OUTGOING=false` by default; wrapper is a plain Lua function.
