@@ -2828,17 +2828,28 @@ Boxes.Special:AddToggle("PositionSpoof", {
 	Text = "God Mode", Default = false,
 	Tooltip = "Hides your character underground on the server, so rush-type entities pass over you."
 })
-Toggles.PositionSpoof:OnChanged(function(Value)
-	if Floor ~= "Fools" and Floor ~= "OldHotel" then
-		if Value then
+Util.GodApply = function(On)
+	if Floor == "Fools" or Floor == "OldHotel" then return end
+	if not Character or not Humanoid or not RootPart or Humanoid.Health <= 0 then return end
+	if On then
+		if Humanoid.HipHeight > 1 then
 			RootPart.CFrame = RootPart.CFrame * CFrame.new(0, -2.346, 0)
-			Humanoid.HipHeight = 0.05
-			RemotesFolder.Crouch:FireServer(true, true)
-		else
-			RootPart.CFrame = RootPart.CFrame * CFrame.new(0, 2.346, 0)
-			Humanoid.HipHeight = 2.396
 		end
+		Humanoid.HipHeight = 0.05
+		Ctx.GodLowered = true
+		local Crouch = RemotesFolder and RemotesFolder:FindFirstChild("Crouch")
+		if Crouch then Crouch:FireServer(true, true) end
+	elseif Ctx.GodLowered or Humanoid.HipHeight < 1 then
+		if Humanoid.HipHeight < 1 then
+			RootPart.CFrame = RootPart.CFrame * CFrame.new(0, 2.346, 0)
+		end
+		Humanoid.HipHeight = 2.396
+		Ctx.GodLowered = false
 	end
+end
+Toggles.PositionSpoof:OnChanged(function(Value)
+	local Ok, Err = pcall(Util.GodApply, Value)
+	if not Ok then warn("[DiamondHub] god mode: " .. tostring(Err)) end
 end)
 Toggles.PositionSpoof:AddKeyPicker("PositionSpoof", {
 	Text = "God Mode", Default = "B", Mode = "Toggle", SyncToggleState = true
@@ -4314,6 +4325,18 @@ Util.OnCharCore = function(NewCharacter, Gen)
 		end
 		end)
 
+		Util.Guard("god hold", function()
+		-- the game / server can put the hip height back (respawn, seats, hiding, anim reset), so keep it lowered every frame
+		if Toggles.PositionSpoof.Value and Floor ~= "Fools" and Floor ~= "OldHotel" and Humanoid.HipHeight > 1
+			and Character:GetAttribute("Hiding") ~= true and LocalPlayer:GetAttribute("Alive") == true then
+			Ctx.GodFix = (Ctx.GodFix or 0) + 1
+			if Ctx.GodFix == 1 or Ctx.GodFix % 120 == 0 then
+				warn("[DiamondHub] god mode: hip height was " .. tostring(Humanoid.HipHeight) .. ", reapplied (" .. Ctx.GodFix .. "x), floor " .. tostring(Floor))
+			end
+			Util.GodApply(true)
+		end
+		end)
+
 		Util.Guard("frame collision", function()
 		if Floor ~= "Fools" and Floor ~= "OldHotel" and not Camera:FindFirstChild("MinecartRig") then
 			RootPart.CanCollide = false
@@ -4460,11 +4483,7 @@ Util.OnCharCore = function(NewCharacter, Gen)
 	task.wait(1)
 	if Gen ~= Ctx.CharGen then return end
 	Util.Guard("spawn tail", function()
-		if Toggles.PositionSpoof.Value and Floor ~= "Fools" and Floor ~= "OldHotel" then
-			RootPart.CFrame = RootPart.CFrame * CFrame.new(0, -2.346, 0)
-			Humanoid.HipHeight = 0.05
-			RemotesFolder.Crouch:FireServer(true, true)
-		end
+		if Toggles.PositionSpoof.Value then Util.GodApply(true) end
 
 		local Jam = Ctx.Hud.Initiator.Main_Game.Health:FindFirstChild("Jam")
 		if Jam and Toggles.StripJamminMusic.Value then

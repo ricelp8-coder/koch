@@ -48,3 +48,8 @@
 
 ## Loader (diamondHub/script)
 - Rejects HTML error pages (`looksLikeCode`), 3 retries to GitHub with `?t=`, then jsDelivr mirror, then cached `<Folder>/Hub.lua`.
+
+## Doors God Mode (PositionSpoof)
+- Lowers root 2.346 + HipHeight 0.05, fires `Crouch(true,true)` every 0.1s, offsets Collision* parts per frame. Not used on Fools/OldHotel (those use the 200-stud FakeOffset path).
+- `Util.GodApply(On)` does the lowering; a per-frame "god hold" guard re-applies it when HipHeight > 1 (report 2026-12: god mode did nothing, Rush killed; client scripts in the new dump were unchanged, cause never confirmed, so a warn `god mode: hip height was ...` is printed when something resets it).
+- New April-fools floor `Fools26` ("Rush mode") is treated as a normal floor by the script.
